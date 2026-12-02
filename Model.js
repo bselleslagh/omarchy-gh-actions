@@ -1,4 +1,5 @@
 .pragma library
+.import "Timeline.js" as Timeline
 
 // Everything here is a pure function over plain data, so it can be tested with
 // node. Service.qml owns the processes and files, Panel.qml owns the pixels.
@@ -8,6 +9,8 @@ var RULES = ["watched", "failures", "all"]
 var MAX_REPOS = 50
 var MAX_RECENT = 50
 var MAX_SEGMENTS = 14
+var MAX_STEPS = 60
+var MAX_BASELINES = 50
 var RECENT_WINDOW_MS = 24 * 3600 * 1000
 var SEEN_TTL_MS = 48 * 3600 * 1000
 var MAX_RESPONSE_CHARS = 4 * 1024 * 1024
@@ -32,10 +35,23 @@ var GLYPHS = {
 
 var RUN_FIELDS = "{id,name,title:.display_title,status,conclusion,branch:.head_branch,"
   + "actor:.actor.login,trigger:.triggering_actor.login,url:.html_url,created:.created_at,"
-  + "started:.run_started_at,updated:.updated_at,attempt:.run_attempt}"
-var JOBS_FILTER = "{total:.total_count,jobs:[.jobs[]|{name,status,conclusion,"
-  + "started:.started_at,completed:.completed_at,"
-  + "step:([.steps[]?|select(.conclusion==\"failure\")|.name]|first)}]}"
+  + "started:.run_started_at,updated:.updated_at,attempt:.run_attempt,sha:.head_sha}"
+var JOB_FIELDS = "id,name,status,conclusion,started:.started_at,completed:.completed_at,"
+  + "step:([.steps[]?|select(.conclusion==\"failure\")|.name]|first)"
+// A job can have hundreds of steps, so GitHub's side keeps only the window shown:
+// MAX_STEPS around the first failed step, else the running one, else the first.
+// Sending them all could push a big run past MAX_RESPONSE_CHARS and lose it whole.
+var STEP_FIELDS = "stepTotal:((.steps // [])|length),"
+  + "steps:((.steps // []) as $s|($s|length) as $n"
+  + "|([$s|to_entries[]|select(.value.conclusion==\"failure\" or .value.conclusion==\"timed_out\")|.key]|first) as $f"
+  + "|([$s|to_entries[]|select(.value.status==\"in_progress\")|.key]|first) as $r"
+  + "|(($f // $r) as $at|if $n <= " + MAX_STEPS + " or $at == null then 0"
+  + " else ([0,([$n - " + MAX_STEPS + ",$at - " + Math.floor(MAX_STEPS / 2) + "]|min)]|max) end) as $from"
+  + "|[$s[$from:$from + " + MAX_STEPS + "][]|{number,name,status,conclusion,"
+  + "started:.started_at,completed:.completed_at}])"
+var JOBS_FILTER = "{total:.total_count,jobs:[.jobs[]|{" + JOB_FIELDS + "," + STEP_FIELDS + "}]}"
+// A baseline is only compared job by job, so its steps stay on GitHub.
+var BASELINE_FILTER = "{total:.total_count,jobs:[.jobs[]|{" + JOB_FIELDS + "}]}"
 
 function meRequest() {
   return { id: "me", kind: "me", path: "user", jq: "{login}" }
@@ -72,14 +88,59 @@ function jobsRequest(repo, id) {
            path: repoPath(repo, rest), endpoint: repoEndpoint(rest), jq: JOBS_FILTER }
 }
 
+// A baseline is kept per attempt: a re-run of it has other jobs.
+function baselineKey(run) {
+  return run.key + "@" + run.attempt
+}
+
+// The jobs of the run an expanded run is compared with. It has finished, so it
+// is fetched once and kept.
+function baselineRequest(run) {
+  var request = jobsRequest(run.repo, run.id)
+  request.id = "baseline:" + baselineKey(run)
+  request.kind = "baseline"
+  request.baseline = baselineKey(run)
+  request.jq = BASELINE_FILTER
+  return request
+}
+
+function repoRequest(repo) {
+  return { id: "repo:" + repo, kind: "repo", repo: repo,
+           path: repoPath(repo, ""), endpoint: repoEndpoint(""), jq: "{default_branch}" }
+}
+
+// What comparing an expanded run still needs: its repo's default branch until
+// that is known, then the jobs of `baseline` unless `held` has them. Else null.
+function comparisonRequest(repo, branch, baseline, held) {
+  if (!branch) return repoRequest(repo)
+  return baseline && !held[baselineKey(baseline)] ? baselineRequest(baseline) : null
+}
+
 // A 304 only helps while the data it confirms is still held, and a request that
 // has to report a result needs the body. Without this, a repo removed and added
-// again would stay empty until something on GitHub changed.
-function etagFor(request, etags, jobs, listed) {
+// again would stay empty until something on GitHub changed. `held` is
+// { jobs, baselines, listed, branches }, as the service keeps them.
+function etagFor(request, etags, held) {
   if (request.then) return ""
-  if (request.kind === "jobs" && !jobs[request.repo + "#" + request.runId]) return ""
-  if (request.kind === "list" && !listed[request.repo]) return ""
-  return etags[request.path] || ""
+  var run = request.repo + "#" + request.runId
+  var have = request.kind === "jobs" ? held.jobs[run]
+    : request.kind === "baseline" ? held.baselines[request.baseline]
+    : request.kind === "list" ? held.listed[request.repo]
+    : request.kind === "repo" ? held.branches[request.repo]
+    : true
+  return have ? etags[request.path] || "" : ""
+}
+
+// Queues a request unless it is waiting (a notification on it rides along) or under way.
+function enqueue(queue, current, request, front) {
+  for (var i = 0; i < queue.length; i++) {
+    if (queue[i].id !== request.id) continue
+    if (request.then) queue[i].then = request.then
+    return
+  }
+  if (!request.then && current && current.id === request.id) return
+  if (front) queue.unshift(request)
+  else queue.push(request)
 }
 
 // `env` so a missing gh is a plain exit 127 rather than a failed process start.
@@ -158,6 +219,10 @@ function validRepo(name) {
   return parts[0] !== "." && parts[0] !== ".." && parts[1] !== "." && parts[1] !== ".."
 }
 
+function commitSha(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value) ? value : ""
+}
+
 function safeUrl(value) {
   var url = typeof value === "string" ? value : ""
   return url.length <= 500 && /^https:\/\/github\.com\/[A-Za-z0-9_.\-\/?=&%#]+$/.test(url) ? url : ""
@@ -171,6 +236,7 @@ function normalizeRun(raw, repo) {
     repo: repo,
     id: raw.id,
     name: text(raw.name) || text(raw.title) || "Workflow",
+    title: text(raw.title),
     status: text(raw.status, 32),
     conclusion: text(raw.conclusion, 32),
     branch: text(raw.branch),
@@ -180,7 +246,8 @@ function normalizeRun(raw, repo) {
     created: created,
     started: stamp(raw.started) || created,
     updated: stamp(raw.updated),
-    attempt: Number.isSafeInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : 1
+    attempt: Number.isSafeInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : 1,
+    sha: commitSha(raw.sha)
   }
 }
 
@@ -196,6 +263,10 @@ function normalizeRuns(json, repo) {
 
 function normalizeChoices(json) {
   return (Array.isArray(json) ? json : []).filter(validRepo).slice(0, 200)
+}
+
+function defaultBranch(json) {
+  return text(json && json.default_branch, 255)
 }
 
 // ---------- What a run or job is doing ----------
@@ -239,27 +310,47 @@ function segments(states, max) {
   return out
 }
 
+function normalizeSteps(raw) {
+  var list = Array.isArray(raw) ? raw.slice(0, 1000) : []
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i] || {}
+    var step = {
+      number: Number.isSafeInteger(item.number) ? item.number : i + 1,
+      name: text(item.name) || "step",
+      status: text(item.status, 32),
+      conclusion: text(item.conclusion, 32),
+      started: stamp(item.started),
+      completed: stamp(item.completed)
+    }
+    step.state = step.conclusion === "skipped" ? "skipped" : jobState(step)
+    out.push(step)
+  }
+  return out
+}
+
 function jobSummary(json) {
   var raw = json && Array.isArray(json.jobs) ? json.jobs.slice(0, 100) : []
   var jobs = []
   var failed = []
   var finished = 0
-  var step = ""
   for (var i = 0; i < raw.length; i++) {
+    var item = raw[i] || {}
+    var steps = normalizeSteps(item.steps)
     var job = {
-      name: text(raw[i] && raw[i].name) || "job",
-      status: text(raw[i] && raw[i].status, 32),
-      conclusion: text(raw[i] && raw[i].conclusion, 32),
-      started: stamp(raw[i] && raw[i].started),
-      completed: stamp(raw[i] && raw[i].completed),
-      step: text(raw[i] && raw[i].step)
+      id: Number.isSafeInteger(item.id) && item.id > 0 ? item.id : 0,
+      name: text(item.name) || "job",
+      status: text(item.status, 32),
+      conclusion: text(item.conclusion, 32),
+      started: stamp(item.started),
+      completed: stamp(item.completed),
+      step: text(item.step),
+      steps: Timeline.stepWindow(steps, MAX_STEPS).steps,
+      stepTotal: Number.isSafeInteger(item.stepTotal) ? Math.max(item.stepTotal, steps.length) : steps.length
     }
     job.state = jobState(job)
     if (job.status === "completed") finished++
-    if (job.state === "failed") {
-      failed.push(job.name)
-      if (!step) step = job.step
-    }
+    if (job.state === "failed") failed.push(job.name)
     jobs.push(job)
   }
   var total = json && Number.isSafeInteger(json.total) ? Math.max(json.total, jobs.length) : jobs.length
@@ -269,7 +360,6 @@ function jobSummary(json) {
     finished: finished,
     left: Math.max(0, total - finished),
     failed: failed,
-    step: step,
     segments: segments(jobs.map(function(job) { return job.state }), MAX_SEGMENTS)
   }
 }
@@ -326,7 +416,7 @@ function parseState(raw) {
         key: row.repo + "#" + row.id, repo: row.repo, id: row.id,
         name: text(row.name) || "Workflow", branch: text(row.branch),
         actor: text(row.actor, 64), trigger: text(row.trigger, 64),
-        phase: text(row.phase, 32), url: safeUrl(row.url),
+        phase: text(row.phase, 32), url: safeUrl(row.url), sha: commitSha(row.sha),
         finished: Number(row.finished) || 0, duration: Number(row.duration) || 0
       })
     }
@@ -445,7 +535,7 @@ function setNotifId(state, key, id) {
 function recentRow(run) {
   var finished = run.updated || run.started
   return { key: run.key, repo: run.repo, id: run.id, name: run.name, branch: run.branch,
-           actor: run.actor, trigger: run.trigger, phase: phase(run), url: run.url,
+           actor: run.actor, trigger: run.trigger, phase: phase(run), url: run.url, sha: run.sha,
            finished: finished, duration: Math.max(0, finished - run.started) }
 }
 
@@ -566,6 +656,65 @@ function upsertRun(rows, run) {
   return out
 }
 
+// A copy of `map` with `key` set last, keeping only the newest `max` entries.
+function remember(map, key, value, max) {
+  var next = shallow(map)
+  delete next[key]
+  next[key] = value
+  var keys = Object.keys(next)
+  for (var i = 0; i < keys.length - max; i++) delete next[keys[i]]
+  return next
+}
+
+function withoutKey(map, key) {
+  var next = shallow(map)
+  delete next[key]
+  return next
+}
+
+// A copy of a map keyed by run key ("owner/name#id") without one repo's runs.
+function withoutRepoRuns(map, repo) {
+  var next = {}
+  for (var key in map)
+    if (key.indexOf(repo + "#") !== 0) next[key] = map[key]
+  return next
+}
+
+// ---------- How long a run usually takes ----------
+
+// From one list response: how long each first attempt that passed took, newest
+// first. A re-run may run only the jobs that failed, so it says little.
+function durations(runs) {
+  var out = []
+  for (var i = 0; i < runs.length; i++) {
+    var run = runs[i]
+    var ms = run.updated - run.started
+    if (run.status === "completed" && run.conclusion === "success" && run.attempt === 1 && run.started > 0 && ms > 0)
+      out.push({ name: run.name, branch: run.branch, ms: ms })
+  }
+  return out
+}
+
+function median(values) {
+  var sorted = values.slice().sort(function(a, b) { return a - b })
+  var mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+// The median of the latest six passes of the same workflow, on the same branch
+// when it has three, else on any. Null below three: too few to go on. Null for a
+// re-run too, which may run only the jobs that failed.
+function estimate(run, samples, now) {
+  if (run.attempt !== 1 || !(run.started > 0)) return null
+  var named = (samples || []).filter(function(sample) { return sample.name === run.name })
+  var branch = named.filter(function(sample) { return sample.branch === run.branch })
+  var pool = (branch.length >= 3 ? branch : named).slice(0, 6)
+  if (pool.length < 3) return null
+  var typical = median(pool.map(function(sample) { return sample.ms }))
+  var remaining = typical - (now - run.started)
+  return { remainingMs: Math.abs(remaining), typicalMs: typical, over: remaining < 0 }
+}
+
 // ---------- What the views show ----------
 
 function activeRuns(state, live) {
@@ -578,25 +727,37 @@ function activeRuns(state, live) {
   return out
 }
 
+// Runs of one commit sit together under a row naming it. A commit with a single
+// run looks like any other run.
 function runRows(state, live, jobs, expandedKey) {
   var rows = []
+  function addRun(run) {
+    var summary = jobs[run.key] || null
+    var open = expandedKey === run.key
+    var failing = !!summary && summary.failed.length > 0
+    rows.push({ type: "run", key: run.key, run: run, summary: summary, open: open, failing: failing,
+                watched: !!state.watched[run.key], display: failing ? "failed" : phase(run) })
+    if (!open) return
+    rows.push({ type: "detail", key: run.key + ":detail", run: run, summary: summary })
+    rows.push({ type: "actions", key: run.key + ":actions", run: run })
+  }
   for (var i = 0; i < state.repos.length; i++) {
     var repo = state.repos[i].name
     var runs = activeRuns({ repos: [state.repos[i]], mineOnly: state.mineOnly, me: state.me, watched: state.watched }, live)
     if (runs.length === 0) continue
     rows.push({ type: "header", key: "header:" + repo, title: repo, count: String(runs.length) })
-    for (var j = 0; j < runs.length; j++) {
-      var run = runs[j]
-      var summary = jobs[run.key] || null
-      var open = expandedKey === run.key
-      var failing = !!summary && summary.failed.length > 0
-      rows.push({ type: "run", key: run.key, run: run, summary: summary, open: open, failing: failing,
-                  watched: !!state.watched[run.key], display: failing ? "failed" : phase(run) })
-      if (!open) continue
-      var list = summary ? summary.jobs : []
-      for (var k = 0; k < list.length; k++)
-        rows.push({ type: "job", key: run.key + ":job:" + k, job: list[k] })
-      rows.push({ type: "actions", key: run.key + ":actions", run: run })
+    var bySha = {}
+    for (var j = 0; j < runs.length; j++)
+      if (runs[j].sha) (bySha[runs[j].sha] = bySha[runs[j].sha] || []).push(runs[j])
+    for (var r = 0; r < runs.length; r++) {
+      var group = bySha[runs[r].sha] || []
+      if (group.length < 2) {
+        addRun(runs[r])
+      } else if (group[0] === runs[r]) {
+        rows.push({ type: "commit", key: "commit:" + repo + "@" + runs[r].sha, sha: runs[r].sha.slice(0, 7),
+                    title: group[0].title, count: group.length })
+        group.forEach(addRun)
+      }
     }
   }
   return rows
@@ -658,7 +819,7 @@ function clock(ms) {
 function span(ms) {
   var total = Math.max(0, Math.floor(ms / 1000))
   if (total < 60) return total + "s"
-  if (total < 3600) return Math.floor(total / 60) + "m " + (total % 60) + "s"
+  if (total < 3600) return Math.floor(total / 60) + "m" + (total % 60 ? " " + (total % 60) + "s" : "")
   return Math.floor(total / 3600) + "h " + (Math.floor(total / 60) % 60) + "m"
 }
 
@@ -667,6 +828,14 @@ function ago(ms) {
   if (total < 60) return total + "s"
   if (total < 3600) return Math.floor(total / 60) + "m"
   return Math.floor(total / 3600) + "h"
+}
+
+// An estimate reads as one: to ten seconds under two minutes, else to the minute.
+function roughly(ms) {
+  var seconds = Math.max(10, Math.round(ms / 10000) * 10)
+  if (seconds < 120) return span(seconds * 1000)
+  var minutes = Math.round(ms / 60000)
+  return minutes < 60 ? minutes + "m" : span(minutes * 60000)
 }
 
 function shortRepo(name) {
@@ -694,7 +863,16 @@ function fill(pattern) {
   })
 }
 
-// `t(key)` looks up the plugin's translated pattern; %1, %2 are filled here.
+// The first failed job that names the step it failed at.
+function failedAt(summary) {
+  var jobs = summary ? summary.jobs : []
+  for (var i = 0; i < jobs.length; i++)
+    if (jobs[i].state === "failed" && jobs[i].step) return jobs[i]
+  return null
+}
+
+// `t(key)` looks up the plugin's translated pattern, and `t(key, count)` the
+// plural form for count; %1, %2 are filled here.
 function notificationFor(event, summary, t) {
   var run = event.run
   var name = notifyText(run.name)
@@ -708,7 +886,12 @@ function notificationFor(event, summary, t) {
     out.urgency = "critical"
     out.glyph = GLYPHS.failed
     out.title = fill(t("notify.failing"), name)
-    out.detail = fill(t("notify.failingDetail"), names, summary ? summary.left : 0)
+    var left = summary ? summary.left : 0
+    var jobsLeft = fill(t("run.jobsLeft", left), left)
+    var at = failedAt(summary)
+    out.detail = at
+      ? fill(t("notify.failingStep"), notifyText(at.name), notifyText(at.step), jobsLeft)
+      : fill(t("notify.failingDetail"), names, jobsLeft)
     out.action = t("notify.openLogs")
   } else if (kind === "failed") {
     out.urgency = "critical"

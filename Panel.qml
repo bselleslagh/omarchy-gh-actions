@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "Timeline.js" as Timeline
 
 // The panel: running runs, what recently finished, and your subscriptions. All
 // colors come from the theme, so a theme switch restyles it live. Everything it
@@ -32,10 +33,14 @@ Panel {
 
   property string tab: "running"
   property string expandedKey: ""
+  // Job ids pass 2^31, so not an int. 0 means the run's default job.
+  property double selectedJobId: 0
   property string cursorKey: ""
   property bool cursorActive: false
   property string filterText: ""
   property bool addFocused: false
+  // From expanding a run until its selected job, which may come later, is shown.
+  property bool revealPending: false
   property double nowMs: Date.now()
 
   readonly property var st: service ? service.st : Model.emptyState()
@@ -57,6 +62,28 @@ Panel {
     return null
   }
 
+  // The expanded run, against the run before it on its repo's default branch.
+  readonly property var detailRow: {
+    for (var i = 0; i < rows.length; i++)
+      if (rows[i].type === "detail") return rows[i]
+    return null
+  }
+  readonly property string defaultBranch: detailRow && service ? service.branches[detailRow.run.repo] || "" : ""
+  readonly property var baselineRun: detailRow && service
+    ? Timeline.baselineFor(detailRow.run, service.pages[detailRow.run.repo], defaultBranch) : null
+  readonly property string baselineKey: baselineRun ? Model.baselineKey(baselineRun) : ""
+  readonly property var baselineSummary: baselineKey ? service.baselines[baselineKey] || null : null
+  readonly property string comparing: detailRow ? detailRow.key + " " + baselineKey : ""
+  onComparingChanged: fetchBaseline()
+  readonly property var line: detailRow ? Timeline.timeline(detailRow.run, detailRow.summary, baselineSummary, nowMs) : null
+  readonly property double shownJobId: {
+    if (!line) return 0
+    for (var i = 0; i < line.rows.length; i++)
+      if (line.rows[i].job.id === selectedJobId) return selectedJobId
+    return Timeline.defaultJob(detailRow.summary)
+  }
+  readonly property bool onExpandedRun: !!cursorRow && cursorRow.type === "run" && cursorRow.key === expandedKey
+
   readonly property string statusLine: {
     if (!service || st.repos.length === 0 || blockedBy) return ""
     if (service.problem === "network") return strings.t("status.network")
@@ -65,7 +92,7 @@ Panel {
     return strings.t("status.updated").arg(Model.ago(nowMs - service.lastOk))
   }
   readonly property string keysLine: addFocused ? strings.t("keys.adding")
-    : tab === "running" ? strings.t("keys.running")
+    : tab === "running" ? strings.t(onExpandedRun ? "keys.expanded" : "keys.running")
     : tab === "recent" ? strings.t("keys.recent")
     : strings.t("keys.repos")
 
@@ -96,6 +123,15 @@ Panel {
   }
 
   function moveCursor(delta) {
+    // Within an expanded run the arrows pick its jobs, and leave it past either end.
+    if (onExpandedRun && line) {
+      var job = Timeline.nextJob(line.rows, shownJobId, delta)
+      if (job !== null) {
+        selectedJobId = job
+        Qt.callLater(revealJob)
+        return
+      }
+    }
     if (selectable.length === 0) return
     var index = -1
     for (var i = 0; i < selectable.length; i++)
@@ -106,23 +142,55 @@ Panel {
     ensureVisible(cursorKey)
   }
 
-  function ensureVisible(key) {
-    var content = panel.loadedContent
-    if (!content) return
-    for (var i = 0; i < rows.length; i++) {
-      if (rows[i].key !== key) continue
-      var item = content.rowRepeater.itemAt(i)
-      if (!item) return
-      var flick = content.flick
-      if (item.y < flick.contentY) flick.contentY = item.y
-      else if (item.y + item.height > flick.contentY + flick.height) flick.contentY = item.y + item.height - flick.height
-      return
-    }
+  // Scrolls as little as shows `top` to `bottom` of the rows, else `top` first.
+  function scrollTo(top, bottom) {
+    var flick = panel.loadedContent.flick
+    if (bottom > flick.contentY + flick.height) flick.contentY = bottom - flick.height
+    if (top < flick.contentY) flick.contentY = top
   }
+
+  function rowItem(key) {
+    var content = panel.loadedContent
+    if (!content) return null
+    for (var i = 0; i < rows.length; i++)
+      if (rows[i].key === key) return content.rowRepeater.itemAt(i)
+    return null
+  }
+
+  function ensureVisible(key) {
+    var item = rowItem(key)
+    if (item) scrollTo(item.y, item.y + item.height)
+  }
+
+  // The expanded run's selected job, and the top of its steps.
+  function revealJob() {
+    var item = detailRow ? rowItem(detailRow.key) : null
+    var span = item && item.item ? item.item.jobSpan(shownJobId) : null
+    if (!span) return
+    revealPending = false
+    panel.loadedContent.rowColumn.forceLayout()
+    scrollTo(item.y + span.top, item.y + span.bottom)
+  }
+
+  onShownJobIdChanged: if (revealPending) Qt.callLater(revealJob)
 
   function toggleExpanded(run) {
     expandedKey = expandedKey === run.key ? "" : run.key
-    if (expandedKey && service) service.fetchJobs(run)
+    selectedJobId = 0
+    revealPending = expandedKey !== ""
+    if (!expandedKey) return
+    if (service) service.fetchJobs(run)
+    // The details are taller than the list: show the run, then its selected job.
+    Qt.callLater(function() {
+      ensureVisible(run.key + ":detail")
+      ensureVisible(run.key)
+      revealJob()
+    })
+  }
+
+  // On opening on an expanded run, and whenever it or its baseline changes.
+  function fetchBaseline() {
+    if (opened && detailRow && service) service.fetchBaseline(detailRow.run.repo, baselineRun)
   }
 
   function openUrl(url) {
@@ -158,6 +226,7 @@ Panel {
 
   onOpenedChanged: {
     nowMs = Date.now()
+    fetchBaseline()
     if (opened) return
     filterText = ""
     addFocused = false
@@ -250,14 +319,42 @@ Panel {
     }
   }
 
+  component CommitRow: Item {
+    id: commitRow
+    readonly property var entry: parent ? parent.modelData : null
+    width: parent ? parent.width : 0
+    height: commitLabel.implicitHeight + Style.space(6)
+    SmallLabel {
+      id: commitLabel
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(8)
+      anchors.right: commitCount.left
+      anchors.rightMargin: Style.space(8)
+      anchors.bottom: parent.bottom
+      text: commitRow.entry ? Model.joinParts([commitRow.entry.sha, commitRow.entry.title]) : ""
+    }
+    SmallLabel {
+      id: commitCount
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(8)
+      anchors.bottom: parent.bottom
+      text: commitRow.entry ? strings.tn("commit.workflows", commitRow.entry.count).arg(commitRow.entry.count) : ""
+    }
+  }
+
   component RunRow: CursorSurface {
     id: runRow
     readonly property var entry: parent ? parent.modelData : null
     readonly property var run: entry ? entry.run : null
     readonly property var summary: entry ? entry.summary : null
     readonly property bool showsJobs: !!summary && summary.total > 0 && !!run && run.status !== "queued"
+    // Its workflow's recent durations, per list page rather than per clock tick.
+    readonly property var samples: run && run.status === "in_progress" && root.service
+      ? Model.durations(root.service.pages[run.repo] || []) : []
     width: parent ? parent.width : 0
-    height: lines.implicitHeight + Style.space(10)
+    // From its lines' text rather than the Column's height, which is only laid
+    // out a frame later: the panel scrolls by row heights right after a rebuild.
+    height: nameLabel.implicitHeight + whereLabel.implicitHeight + lines.spacing + Style.space(10)
     foreground: root.foreground
     accent: root.accent
     hasCursor: root.cursorActive && !!entry && root.cursorKey === entry.key
@@ -337,13 +434,16 @@ Panel {
             ? strings.t("run.failedJob").arg(runRow.summary.failed[0]) : ""
         }
         SmallLabel {
+          id: whereLabel
           width: parent.width - (failedLabel.visible ? failedLabel.width + parent.spacing : 0)
           text: {
             var run = runRow.run
             if (!run) return ""
             var who = Model.isMine(run, root.st.me) ? strings.t("run.you") : run.actor
             var left = runRow.entry.failing ? strings.tn("run.jobsLeft", runRow.summary.left).arg(runRow.summary.left) : who
-            return Model.joinParts([run.branch, left])
+            var eta = run.status === "in_progress" ? Model.estimate(run, runRow.samples, root.nowMs) : null
+            var time = !eta ? "" : strings.t(eta.over ? "run.over" : "run.left").arg(Model.roughly(eta.remainingMs))
+            return Model.joinParts([run.branch, left, time])
           }
         }
       }
@@ -373,61 +473,6 @@ Panel {
         root.pointAt(runRow.entry.key)
         if (mouse.button === Qt.RightButton) root.toggleExpanded(runRow.run)
         else root.activate(runRow.entry)
-      }
-    }
-  }
-
-  component JobRow: Item {
-    id: jobRow
-    readonly property var entry: parent ? parent.modelData : null
-    readonly property var job: entry ? entry.job : null
-    width: parent ? parent.width : 0
-    height: jobLines.implicitHeight + Style.space(4)
-    Column {
-      id: jobLines
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(32)
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      Item {
-        width: parent.width
-        height: Math.max(jobGlyph.height, jobName.implicitHeight)
-        StatusGlyph {
-          id: jobGlyph
-          anchors.verticalCenter: parent.verticalCenter
-          font.pixelSize: Style.font.bodySmall
-          display: !jobRow.job ? "" : jobRow.job.state === "failed" ? "failed"
-            : jobRow.job.state === "active" ? "running"
-            : jobRow.job.state === "done" ? "passed" : "queued"
-        }
-        SmallLabel {
-          id: jobName
-          anchors.left: jobGlyph.right
-          anchors.leftMargin: Style.space(6)
-          anchors.right: jobTime.left
-          anchors.rightMargin: Style.space(8)
-          anchors.verticalCenter: parent.verticalCenter
-          color: jobRow.job && jobRow.job.state === "failed" ? root.urgent : root.foreground
-          text: jobRow.job ? jobRow.job.name : ""
-        }
-        SmallLabel {
-          id: jobTime
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          text: {
-            var job = jobRow.job
-            if (!job || !job.started) return "–"
-            return Model.clock((job.completed || root.nowMs) - job.started)
-          }
-        }
-      }
-      SmallLabel {
-        visible: !!jobRow.job && jobRow.job.state === "failed" && jobRow.job.step !== ""
-        width: parent.width
-        leftPadding: jobGlyph.width + Style.space(6)
-        color: root.urgent
-        text: jobRow.job ? strings.t("job.failedStep").arg(jobRow.job.step) : ""
       }
     }
   }
@@ -583,8 +628,31 @@ Panel {
   }
 
   Component { id: headerRowComponent; HeaderRow {} }
+  Component { id: commitRowComponent; CommitRow {} }
   Component { id: runRowComponent; RunRow {} }
-  Component { id: jobRowComponent; JobRow {} }
+  Component {
+    id: detailRowComponent
+    RunDetail {
+      width: parent ? parent.width : 0
+      line: root.line
+      loading: !!root.detailRow && !root.detailRow.summary
+      compared: !!root.baselineSummary
+      branch: root.defaultBranch
+      selectedJobId: root.shownJobId
+      nowMs: root.nowMs
+      foreground: root.foreground
+      dim: root.dim
+      urgent: root.urgent
+      accent: root.accent
+      success: root.success
+      warning: root.warning
+      fontFamily: root.fontFamily
+      onPicked: function(id) {
+        root.selectedJobId = id
+        if (root.detailRow) root.pointAt(root.detailRow.run.key)
+      }
+    }
+  }
   Component { id: actionsRowComponent; ActionsRow {} }
   Component { id: recentRowComponent; RecentRow {} }
   Component { id: repoRowComponent; RepoRow {} }
@@ -592,8 +660,9 @@ Panel {
 
   function componentFor(type) {
     if (type === "header") return headerRowComponent
+    if (type === "commit") return commitRowComponent
     if (type === "run") return runRowComponent
-    if (type === "job") return jobRowComponent
+    if (type === "detail") return detailRowComponent
     if (type === "actions") return actionsRowComponent
     if (type === "recent") return recentRowComponent
     if (type === "repo") return repoRowComponent
@@ -608,13 +677,16 @@ Panel {
     open: root.opened
     centerOnBar: false
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(480))
+    // Wide enough for a time axis while a run is expanded. No animation: the
+    // arrow keys open and close it many times a day.
+    contentWidth: panel.fittedContentWidth(Style.space(root.detailRow ? 720 : 480))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias flick: flick
       property alias rowRepeater: rowRepeater
+      property alias rowColumn: rowColumn
       property alias addField: addField
       implicitHeight: column.implicitHeight
       anchors.fill: parent
@@ -811,7 +883,7 @@ Panel {
           id: flick
           visible: root.rows.length > 0
           width: parent.width
-          height: visible ? Math.min(contentHeight, Style.space(440)) : 0
+          height: visible ? Math.min(contentHeight, Style.space(root.detailRow ? 640 : 440)) : 0
           contentWidth: width
           contentHeight: rowColumn.implicitHeight
           clip: true

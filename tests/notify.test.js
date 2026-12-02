@@ -7,13 +7,12 @@ const {spawnSync} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const vm = require('node:vm');
+const {load} = require('./load.js');
 
 const root = path.join(__dirname, '..');
 const helper = path.join(root, 'notify.pl');
 const fake = path.join(__dirname, 'fake-notifications.py');
-const Model = {};
-vm.runInNewContext(fs.readFileSync(path.join(root, 'Model.js'), 'utf8').replace(/^\.pragma library$/m, ''), Model);
+const Model = load('Model.js');
 const strings = JSON.parse(fs.readFileSync(path.join(root, 'i18n/en.json'), 'utf8'));
 const t = key => strings[key];
 

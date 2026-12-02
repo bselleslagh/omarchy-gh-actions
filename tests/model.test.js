@@ -2,12 +2,10 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
+const {load, root} = require('./load.js');
 
-const root = path.join(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
-const Model = {};
-vm.runInNewContext(read('Model.js').replace(/^\.pragma library$/m, ''), Model);
+const Model = load('Model.js');
 
 // vm objects have another realm's prototypes, which deepEqual treats as different.
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -90,14 +88,16 @@ test('the etag header is only sent when there is one', () => {
 test('a private repo name never goes on gh\'s command line', () => {
   // Command lines are readable by every local account; the environment is not.
   const secret = 'acme-corp/secret-project';
-  for (const request of [Model.listRequest(secret), Model.runRequest(secret, 7), Model.jobsRequest(secret, 7)]) {
+  const requests = [Model.listRequest(secret), Model.runRequest(secret, 7), Model.jobsRequest(secret, 7),
+    Model.baselineRequest(Model.normalizeRun({id: 7}, secret)), Model.repoRequest(secret)];
+  for (const request of requests) {
     const argv = plain(Model.ghArgv(request, 'W/"etag"'));
     assert.equal(argv.join('\n').includes('secret'), false, argv.join(' '));
     assert.equal(argv.join('\n').includes('acme-corp'), false, argv.join(' '));
-    assert.match(argv[6], /^repos\/\{owner\}\/\{repo\}\/actions\/runs/);
+    assert.match(argv[6], /^repos\/\{owner\}\/\{repo\}(\/actions\/runs|$)/);
     assert.equal(Model.ghEnvironment(request).GH_REPO, secret);
     // The etag stays keyed by the real resource, so repos never share one.
-    assert.equal(request.path.startsWith(`repos/${secret}/`), true);
+    assert.equal(request.path === `repos/${secret}` || request.path.startsWith(`repos/${secret}/`), true);
   }
   assert.notEqual(Model.listRequest('a/one').path, Model.listRequest('a/two').path);
   // Requests that name no repo unset an inherited GH_REPO.
@@ -108,12 +108,86 @@ test('a private repo name never goes on gh\'s command line', () => {
 test('a cached etag is only sent while its data is still held', () => {
   const list = Model.listRequest(repo);
   const jobs = Model.jobsRequest(repo, 1);
-  const etags = {[list.path]: 'L', [jobs.path]: 'J'};
-  assert.equal(Model.etagFor(list, etags, {}, {}), '');
-  assert.equal(Model.etagFor(list, etags, {}, {[repo]: {}}), 'L');
-  assert.equal(Model.etagFor(jobs, etags, {}, {}), '');
-  assert.equal(Model.etagFor(jobs, etags, {[`${repo}#1`]: {}}, {}), 'J');
-  assert.equal(Model.etagFor({...jobs, then: {}}, etags, {[`${repo}#1`]: {}}, {}), '');
+  const baseline = Model.baselineRequest(run(1));
+  const branch = Model.repoRequest(repo);
+  const etags = {[list.path]: 'L', [jobs.path]: 'J', [branch.path]: 'R'};
+  const held = (extra = {}) => ({jobs: {}, baselines: {}, listed: {}, branches: {}, ...extra});
+  assert.equal(Model.etagFor(list, etags, held()), '');
+  assert.equal(Model.etagFor(list, etags, held({listed: {[repo]: {}}})), 'L');
+  assert.equal(Model.etagFor(jobs, etags, held()), '');
+  assert.equal(Model.etagFor(jobs, etags, held({jobs: {[`${repo}#1`]: {}}})), 'J');
+  assert.equal(Model.etagFor({...jobs, then: {}}, etags, held({jobs: {[`${repo}#1`]: {}}})), '');
+  // A baseline shares its run's jobs resource, but only its own copy counts.
+  assert.equal(baseline.path, jobs.path);
+  assert.equal(Model.etagFor(baseline, etags, held({jobs: {[`${repo}#1`]: {}}})), '');
+  assert.equal(Model.etagFor(baseline, etags, held({baselines: {[`${repo}#1@1`]: {}}})), 'J');
+  // A re-run of it is another baseline.
+  assert.equal(Model.etagFor(Model.baselineRequest(run(1, {attempt: 2})), etags, held({baselines: {[`${repo}#1@1`]: {}}})), '');
+  assert.equal(Model.etagFor(branch, etags, held()), '');
+  assert.equal(Model.etagFor(branch, etags, held({branches: {[repo]: 'main'}})), 'R');
+});
+
+test('the default branch comes from the repo and is bounded', () => {
+  const request = Model.repoRequest(repo);
+  assert.equal(request.path, `repos/${repo}`);
+  assert.equal(request.endpoint, 'repos/{owner}/{repo}');
+  assert.equal(request.jq, '{default_branch}');
+  assert.equal(Model.defaultBranch({default_branch: 'trunk'}), 'trunk');
+  assert.equal(Model.defaultBranch({default_branch: 'a\nb'}), 'a b');
+  assert.equal(Model.defaultBranch({default_branch: 'x'.repeat(400)}).length, 255);
+  for (const bad of [null, {}, {default_branch: 7}, 'main']) assert.equal(Model.defaultBranch(bad), '');
+});
+
+test('a baseline asks for its jobs without their steps', () => {
+  const baseline = Model.baselineRequest(run(9));
+  assert.equal(baseline.kind, 'baseline');
+  assert.notEqual(baseline.id, Model.jobsRequest(repo, 9).id);
+  assert.doesNotMatch(baseline.jq, /steps:/);
+});
+
+// gh runs the filter with its built-in gojq; jq reads the same language.
+const jq = require('node:child_process').spawnSync('sh', ['-c', 'command -v jq'], {encoding: 'utf8'}).stdout.trim();
+
+test('a big run comes back small, with each failed or running step kept', {skip: !jq && 'no jq'}, () => {
+  const name = 'n'.repeat(100);
+  const job = (id, at, conclusion) => ({
+    id, name: `job ${id}`, status: conclusion ? 'completed' : 'in_progress', conclusion,
+    started_at: iso(NOW - 600000), completed_at: conclusion ? iso(NOW) : null,
+    steps: Array.from({length: 200}, (_, i) => ({
+      number: i + 1, name: `${name} ${i + 1}`, started_at: iso(NOW - 600000), completed_at: iso(NOW),
+      status: i === at && !conclusion ? 'in_progress' : 'completed',
+      conclusion: i === at ? conclusion : 'success',
+    })),
+  });
+  const jobs = Array.from({length: 100}, (_, i) => job(i + 1, 150, i % 2 ? 'failure' : null));
+  const out = require('node:child_process').spawnSync(jq, ['-c', Model.jobsRequest(repo, 9).jq],
+    {input: JSON.stringify({total_count: 100, jobs}), encoding: 'utf8', maxBuffer: 64 << 20});
+  assert.equal(out.status, 0, out.stderr);
+  assert.ok(out.stdout.length < Model.MAX_RESPONSE_CHARS, `${out.stdout.length} chars`);
+  const summary = Model.jobSummary(JSON.parse(out.stdout));
+  assert.equal(summary.jobs.length, 100);
+  for (const kept of summary.jobs) {
+    assert.equal(kept.stepTotal, 200);
+    assert.equal(kept.steps.length, 60);
+    assert.ok(kept.steps.some(step => step.number === 151 && (step.state === 'failed' || step.state === 'active')));
+  }
+  // Short jobs come over whole.
+  const small = JSON.parse(require('node:child_process').spawnSync(jq, ['-c', Model.jobsRequest(repo, 9).jq],
+    {input: JSON.stringify({total_count: 1, jobs: [{...job(1, 3, 'failure'), steps: job(1, 3, 'failure').steps.slice(0, 5)}]}), encoding: 'utf8'}).stdout);
+  assert.equal(small.jobs[0].stepTotal, 5);
+  assert.equal(small.jobs[0].steps.length, 5);
+});
+
+test('kept baselines are bounded and leave with their repo', () => {
+  let map = {};
+  for (let id = 1; id <= 25; id++) map = Model.remember(map, `${repo}#${id}`, {id}, 20);
+  assert.equal(Object.keys(map).length, 20);
+  assert.equal(map[`${repo}#5`], undefined);
+  assert.ok(map[`${repo}#25`]);
+  map = Model.remember(map, 'acme/other#1', {id: 1}, 20);
+  assert.deepEqual(Object.keys(Model.withoutRepoRuns(map, repo)), ['acme/other#1']);
+  // `acme/app` must not take `acme/app2` with it.
+  assert.deepEqual(Object.keys(Model.withoutRepoRuns({'acme/app2#1': 1}, repo)), ['acme/app2#1']);
 });
 
 test('repo names cannot escape the API path', () => {
@@ -141,6 +215,14 @@ test('run data is bounded and invalid runs are dropped', () => {
   assert.equal(Model.normalizeRuns('nonsense', repo).length, 0);
 });
 
+test('only a full lowercase commit is kept from GitHub', () => {
+  const sha = 'c0ffee'.repeat(6) + 'abcd';
+  assert.equal(Model.normalizeRun({id: 1, sha}, repo).sha, sha);
+  for (const bad of [sha.toUpperCase(), sha.slice(1), 'x'.repeat(40), 7, null])
+    assert.equal(Model.normalizeRun({id: 1, sha: bad}, repo).sha, '', String(bad));
+  assert.equal(Model.parseState(JSON.stringify({recent: [{repo, id: 1, sha: 'nope'}]})).recent[0].sha, '');
+});
+
 test('phases follow GitHub status and conclusion', () => {
   const cases = [
     ['queued', null, 'queued'], ['requested', null, 'queued'], ['pending', null, 'queued'],
@@ -164,7 +246,54 @@ test('job summary counts finished, failed and remaining jobs', () => {
   assert.equal(summary.finished, 2);
   assert.equal(summary.left, 2);
   assert.deepEqual(plain(summary.failed), ['b']);
-  assert.equal(summary.step, 'Push schema');
+  assert.equal(summary.jobs[1].step, 'Push schema');
+});
+
+test('jobs keep their id and steps, bounded and validated', () => {
+  const steps = Array.from({length: 80}, (_, i) => ({
+    number: i + 1, name: `step ${i + 1}`, status: 'completed', conclusion: 'success',
+    started: iso(NOW - 60000), completed: iso(NOW - 50000),
+  }));
+  steps[2] = {...steps[2], conclusion: 'failure'};
+  steps[3] = {...steps[3], conclusion: 'skipped'};
+  steps[4] = {...steps[4], status: 'in_progress', conclusion: null, completed: null};
+  steps[5] = {...steps[5], status: 'queued', conclusion: null, started: null, completed: null};
+  steps[6] = {number: 'x', name: '<b>x</b>\n', status: 7};
+  const summary = Model.jobSummary({jobs: [
+    {id: 143210078176, name: 'test', status: 'in_progress', conclusion: null, step: 'step 3', steps},
+    {id: 'nope', name: 'lint', status: 'queued', conclusion: null},
+  ]});
+  const [job, lint] = summary.jobs;
+  assert.equal(job.id, 143210078176);
+  assert.equal(lint.id, 0);
+  assert.deepEqual(plain(lint.steps), []);
+  assert.equal(job.steps.length, 60);
+  assert.equal(job.stepTotal, 80);
+  assert.deepEqual(plain(job.steps.slice(0, 6).map(step => step.state)), ['done', 'done', 'failed', 'skipped', 'active', 'idle']);
+  assert.deepEqual(plain(job.steps[0]), {
+    number: 1, name: 'step 1', status: 'completed', conclusion: 'success',
+    started: NOW - 60000, completed: NOW - 50000, state: 'done',
+  });
+  // Bad fields fall back; markup stays text for the view to show as plain text.
+  assert.deepEqual(plain(job.steps[6]), {number: 7, name: '<b>x</b>', status: '', conclusion: '', started: 0, completed: 0, state: 'idle'});
+  // The first failed step is still what a notification names.
+  assert.equal(job.step, 'step 3');
+});
+
+test('a job with more than 60 steps keeps the 60 around its failed one', () => {
+  const steps = Array.from({length: 61}, (_, i) => ({
+    number: i + 1, name: `step ${i + 1}`, status: 'completed', conclusion: i === 60 ? 'failure' : 'success',
+  }));
+  const [job] = Model.jobSummary({jobs: [{id: 1, name: 'test', status: 'completed', conclusion: 'failure', steps}]}).jobs;
+  assert.equal(job.steps.length, 60);
+  assert.equal(job.stepTotal, 61);
+  assert.equal(job.steps[0].number, 2);
+  assert.deepEqual(plain(job.steps[59]), {number: 61, name: 'step 61', status: 'completed', conclusion: 'failure', started: 0, completed: 0, state: 'failed'});
+  // Else around the running one, else the first 60.
+  steps[60] = {...steps[60], status: 'in_progress', conclusion: null};
+  assert.equal(Model.jobSummary({jobs: [{steps}]}).jobs[0].steps.at(-1).state, 'active');
+  steps[60] = {...steps[60], status: 'completed', conclusion: 'success'};
+  assert.equal(Model.jobSummary({jobs: [{steps}]}).jobs[0].steps[0].number, 1);
 });
 
 test('a failure in a huge matrix still shows in the compressed blocks', () => {
@@ -371,13 +500,37 @@ test('rows are grouped by repo and Mine narrows them', () => {
   assert.equal(Model.runRows(state, live, {}, '').length, 3);
 });
 
-test('a failing job marks the run row and opening a run adds its jobs', () => {
+test('runs of one commit sit together under a row naming it', () => {
+  const a = 'a'.repeat(40);
+  const b = 'b'.repeat(40);
+  let state = Model.addRepo(Model.emptyState(), repo);
+  const runs = [
+    run(1, {sha: a, title: 'Fix the login', name: 'CI'}), run(2, {sha: b}), run(3, {sha: a, name: 'Deploy'}),
+    run(4), run(5), run(6, {sha: a, name: 'Lint'}),
+  ];
+  const rows = Model.runRows(state, {[repo]: runs}, {}, `${repo}#3`);
+  assert.deepEqual(plain(rows.map(row => row.key)), [
+    `header:${repo}`, `commit:${repo}@${a}`, `${repo}#1`, `${repo}#3`, `${repo}#3:detail`, `${repo}#3:actions`, `${repo}#6`,
+    `${repo}#2`, `${repo}#4`, `${repo}#5`,
+  ]);
+  assert.deepEqual(plain({...rows[1], key: undefined}), {type: 'commit', sha: 'aaaaaaa', title: 'Fix the login', count: 3});
+  assert.equal(rows[0].count, '6');
+  // A commit with one run, or runs with no commit, look as they always did.
+  const plainRows = Model.runRows(state, {[repo]: [run(2, {sha: b}), run(4), run(5)]}, {}, '');
+  assert.deepEqual(plain(plainRows.map(row => row.type)), ['header', 'run', 'run', 'run']);
+  // Watching stays per run.
+  state = Model.toggleWatch(state, runs[0]);
+  assert.deepEqual(plain(Model.runRows(state, {[repo]: runs}, {}, '').filter(row => row.watched).map(row => row.key)), [`${repo}#1`]);
+});
+
+test('a failing job marks the run row and opening a run adds its details', () => {
   const state = Model.addRepo(Model.emptyState(), repo);
   const key = `${repo}#1`;
   const summary = Model.jobSummary({jobs: [{name: 'x', status: 'completed', conclusion: 'failure'}]});
   const rows = Model.runRows(state, {[repo]: [run(1)]}, {[key]: summary}, key);
-  assert.deepEqual(plain(rows.map(row => row.type)), ['header', 'run', 'job', 'actions']);
+  assert.deepEqual(plain(rows.map(row => row.type)), ['header', 'run', 'detail', 'actions']);
   assert.equal(rows[1].display, 'failed');
+  assert.equal(rows[2].summary, summary);
 });
 
 test('repo search finds your repos, hides subscribed ones and accepts a full name', () => {
@@ -413,14 +566,63 @@ test('times read as you would expect', () => {
   assert.equal(Model.clock(167000), '02:47');
   assert.equal(Model.clock(3723000), '1:02:03');
   assert.equal(Model.span(401000), '6m 41s');
+  assert.equal(Model.span(180000), '3m');
   assert.equal(Model.span(3723000), '1h 2m');
   assert.equal(Model.ago(720000), '12m');
 });
 
+test('only first attempts that passed count towards how long a run takes', () => {
+  const took = (id, minutes, fields = {}) => done(id, 'success', {
+    started: iso(NOW - 3600000), updated: iso(NOW - 3600000 + minutes * 60000), ...fields});
+  const samples = Model.durations([
+    took(1, 4), took(2, 5, {branch: 'dev', name: 'Lint'}), done(3, 'failure'), took(4, 9, {attempt: 2}),
+    took(5, 0), run(6), took(7, 6, {updated: 'never'}), took(8, 6, {started: 'never', created: 'never'}),
+  ]);
+  assert.deepEqual(plain(samples), [{name: 'CI', branch: 'main', ms: 240000}, {name: 'Lint', branch: 'dev', ms: 300000}]);
+});
+
+test('time left is the median of recent passes of the same workflow', () => {
+  const sample = (minutes, fields = {}) => ({name: 'CI', branch: 'main', ms: minutes * 60000, ...fields});
+  const going = run(1, {started: iso(NOW - 120000)});
+  assert.equal(Model.estimate(going, [sample(5), sample(6)], NOW), null);
+  assert.equal(Model.estimate(going, [sample(5), sample(6), sample(7, {name: 'Lint'})], NOW), null);
+  assert.deepEqual(plain(Model.estimate(going, [sample(5), sample(9), sample(6)], NOW)),
+    {remainingMs: 240000, typicalMs: 360000, over: false});
+  // Only the latest six count, and an even count takes the middle two.
+  const many = [4, 4, 6, 8, 10, 10, 60, 60].map(minutes => sample(minutes));
+  assert.equal(Model.estimate(going, many, NOW).typicalMs, 420000);
+  // The same branch wins once it has three; until then, any branch.
+  const mixed = [sample(20, {branch: 'dev'}), sample(3), sample(3), sample(20, {branch: 'dev'}), sample(20, {branch: 'dev'})];
+  assert.equal(Model.estimate(run(1, {branch: 'dev'}), mixed, NOW).typicalMs, 1200000);
+  assert.equal(Model.estimate(run(1, {branch: 'feature'}), mixed, NOW).typicalMs, 1200000);
+  assert.equal(Model.estimate(going, mixed, NOW).typicalMs, 1200000);
+  // Past the usual time it says how far past.
+  const late = Model.estimate(run(1, {started: iso(NOW - 480000)}), [sample(5), sample(5), sample(5)], NOW);
+  assert.deepEqual(plain(late), {remainingMs: 180000, typicalMs: 300000, over: true});
+  assert.equal(Model.estimate(going, undefined, NOW), null);
+  // A re-run may run only the jobs that failed, so full runs say nothing about it.
+  assert.equal(Model.estimate(run(1, {started: iso(NOW - 60000), attempt: 2}), [sample(10), sample(10), sample(10)], NOW), null);
+});
+
+test('estimates are rounded to what they are worth', () => {
+  assert.equal(Model.roughly(0), '10s');
+  assert.equal(Model.roughly(44000), '40s');
+  assert.equal(Model.roughly(95000), '1m 40s');
+  assert.equal(Model.roughly(116000), '2m');
+  assert.equal(Model.roughly(194000), '3m');
+  assert.equal(Model.roughly(3725000), '1h 2m');
+});
+
 const strings = JSON.parse(read('i18n/en.json'));
-const t = key => {
-  assert.equal(typeof strings[key], 'string', key);
-  return strings[key];
+// As the service passes it: a plural entry needs a count, English needs one and other.
+const t = (key, count) => {
+  const value = strings[key];
+  if (count === undefined) {
+    assert.equal(typeof value, 'string', key);
+    return value;
+  }
+  assert.equal(typeof value, 'object', key);
+  return count === 1 ? value.one : value.other;
 };
 
 test('notifications say what happened and link to the run', () => {
@@ -437,6 +639,34 @@ test('notifications say what happened and link to the run', () => {
   assert.equal(passed.detail, 'All 3 jobs passed');
   for (const kind of ['failing', 'waiting', 'cancelled', 'other'])
     assert.ok(Model.notificationFor({kind, run: run(1)}, null, t).title, kind);
+});
+
+test('the early warning names the step a job failed at and how many jobs are left', () => {
+  const summary = Model.jobSummary({total: 5, jobs: [
+    {name: 'lint', status: 'completed', conclusion: 'success'},
+    {name: 'typecheck', status: 'completed', conclusion: 'failure', step: 'Run tests'},
+    {name: 'e2e', status: 'in_progress', conclusion: null},
+  ]});
+  const failing = Model.notificationFor({kind: 'failing', run: run(1)}, summary, t);
+  assert.equal(failing.title, 'CI is failing');
+  assert.equal(failing.detail, 'typecheck failed at Run tests · 3 jobs left');
+  assert.equal(failing.body, `typecheck failed at Run tests · 3 jobs left\n${repo} · main`);
+  // The step is the failed job's own, even when an earlier failed job has none.
+  const second = Model.jobSummary({total: 3, jobs: [
+    {name: 'a', status: 'completed', conclusion: 'failure'},
+    {name: 'b', status: 'completed', conclusion: 'failure', step: 'Deploy'},
+    {name: 'c', status: 'in_progress', conclusion: null},
+  ]});
+  assert.equal(Model.notificationFor({kind: 'failing', run: run(1)}, second, t).detail, 'b failed at Deploy · 1 job left');
+  // Without a known step it lists the failed jobs.
+  const unnamed = Model.jobSummary({total: 3, jobs: [
+    {name: 'a', status: 'completed', conclusion: 'failure'},
+    {name: 'b', status: 'completed', conclusion: 'timed_out'},
+  ]});
+  assert.equal(Model.notificationFor({kind: 'failing', run: run(1)}, unnamed, t).detail, 'a, b failed · 1 job left');
+  // A step named like markup reaches the card without it.
+  const hostile = Model.jobSummary({total: 1, jobs: [{name: 'x', status: 'completed', conclusion: 'failure', step: '<img src=x>'}]});
+  assert.doesNotMatch(Model.notificationFor({kind: 'failing', run: run(1)}, hostile, t).body, /[<>]/);
 });
 
 test('notification text cannot carry markup or pose as an option', () => {
