@@ -3,7 +3,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Hub.js" as Hub
-import "Model.js" as Model
+import "ViewModel.js" as ViewModel
 
 // The bar button, and the host of the panel. There is one of these per screen;
 // they all show the same service.
@@ -81,7 +81,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: Model.barLabel(root.status, root.vertical)
+    text: ViewModel.barLabel(root.status, root.vertical)
     active: root.status.state === "failed"
     dimmed: root.status.state === "quiet" || root.status.state === "problem"
     foreground: root.status.state === "waiting" && root.service

@@ -7,15 +7,24 @@ An Omarchy bar widget that shows the GitHub Actions runs in the repos you subscr
 ## What it does
 
 - **Repos tab:** press `/` and type to search your GitHub, or type a full `owner/name`. Each repo has a rule for what notifies you: watched runs (the default), all failures or all runs.
-- **Running tab:** every active run across your repos, with one block per job.
+- **Running tab:** a card for every active run across your repos. It shows the run's title and how long it has been going, the commit's first line when that differs from the title (else the workflow and branch), and a line with the avatar of whoever started it, the pull request (click it to open it), the short commit and the state. A running run says about how long it has left, or how far it is over its usual time, from the median of its workflow's last passing runs (on the same branch when there are three). Under that, each running job shows its current step and each failed job the step it failed at, with how far through its steps it got, up to four, failures first. Workflows started by the same commit sit next to each other.
 - **Watch a run:** click it, or press Enter. You get a notification when a job first fails, when the run ends, and when it waits for approval. Runs you start are watched automatically.
-- **Job details:** right-click a run, or press the right arrow.
+- **Job details:** right-click a run, or press the right arrow. See [The expanded run](#the-expanded-run).
+- **Open on GitHub:** press `o` on a run, or use the button under its jobs.
 - **Recent tab:** what finished in the last 24 hours, including anything that finished while your computer was asleep.
 - **Mine / All:** narrows the lists and the bar count to runs you started or watch.
 
 The first version only reads from GitHub. It has no Re-run or Cancel.
 
-## Screenshots
+## The expanded run
+
+An expanded run shows its jobs and steps, and the panel widens to fit it:
+
+- **Its jobs on one time axis.** A bar is where a job ran. A running job's bar ends at the line marking now, then runs on in shade to where the same job ended in the run it is compared with. A queued job shows only that shade. A thin line under a bar is where the same job ran in that run. Skipped jobs share one line at the end.
+- **A "before" column** compares each job with the newest earlier finished run of the same workflow on the repo's default branch: `broke` (fails now, didn't then), `new` (didn't run then), `↑` slower or `↓` faster with the earlier time, or just the earlier time. Differences under 5 seconds or 15% get no colour.
+- **The steps of the selected job**, with the failed step in red and skipped ones dimmed. The first failed job is selected, else the first running one, else the last that ran. Up and down move between jobs, and past the first or last job to the next run.
+
+Logs stay on GitHub: press `o`.
 
 | Running, with a run's jobs open | Recent |
 |---|---|
@@ -69,7 +78,11 @@ This disables the plugin, takes its icon off the bar and deletes its files. Your
 
 While you have repos subscribed, the plugin checks GitHub through `gh`: every 20 seconds while runs are active (you can change this in Setup > Plugins), and every minute otherwise. Checks that find no change don't count against GitHub's rate limit, and it pauses when the limit runs low. With no repos subscribed it makes no calls.
 
-Your subscriptions and watched runs are stored in `~/.local/state/omarchy/gh-actions/state.json`, in a folder only your account can open. Data goes only between `gh` and GitHub.
+When you expand a run, it asks that run's repo for its default branch, the first time only, and then for the jobs of the run it is compared with. Until the branch is known there is no comparison. That run has finished, so its jobs are fetched once per attempt and kept for the session, up to 50 comparisons; an older one is fetched again if you open it again.
+
+While the panel is open, the cards load avatars from `https://avatars.githubusercontent.com`, GitHub's avatar host, at 40 pixels. Only that host is accepted, and nothing loads while the panel is closed.
+
+Your subscriptions and watched runs are stored in `~/.local/state/omarchy/gh-actions/state.json`, in a folder only your account can open. Data goes only between the plugin and GitHub.
 
 ## Private repos
 
@@ -101,7 +114,7 @@ All colors come from the active Omarchy theme and change live when you switch th
 
 ## Development
 
-Tests cover the logic in `Model.js` and run with Node's built-in test runner (`node --test tests/`). `tests/notify.test.js` also sends notifications through `notify.pl` on a private D-Bus with a stand-in daemon and checks that the helper's command line shows none of their text. It needs `dbus-run-session` and Python's `dbus` and `gi` modules, and is skipped without them.
+Tests cover the logic in `Model.js`, `ViewModel.js` and `Timeline.js` and run with Node's built-in test runner (`node --test tests/`). `tests/notify.test.js` also sends notifications through `notify.pl` on a private D-Bus with a stand-in daemon and checks that the helper's command line shows none of their text. It needs `dbus-run-session` and Python's `dbus` and `gi` modules, and is skipped without them.
 
 Quickshell keeps its own copy of a plugin's files once loaded, so restart the shell to pick up code changes.
 

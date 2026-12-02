@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import "Hub.js" as Hub
 import "Model.js" as Model
+import "ViewModel.js" as ViewModel
 
 // The one instance that talks to GitHub, however many bars are on screen. It
 // polls through the GitHub CLI, keeps what you subscribed to and watch on disk,
@@ -33,6 +34,11 @@ Item {
   property bool ready: false
   property var live: ({})
   property var jobs: ({})
+  // The latest list page of each repo: how long runs took, and what an expanded
+  // run is compared with.
+  property var pages: ({})
+  property var branches: ({})
+  property var baselines: ({})
   property var repoChoices: []
   property var repoErrors: ({})
   property string problem: ""
@@ -42,10 +48,10 @@ Item {
   property bool autoWatchMine: true
   property int pollIntervalSec: 20
 
-  readonly property var activeRuns: Model.activeRuns(st, live)
+  readonly property var activeRuns: ViewModel.activeRuns(st, live)
   readonly property int watchedActive: activeRuns.filter(function(run) { return !!st.watched[run.key] }).length
   readonly property int waitingWatched: activeRuns.filter(function(run) { return !!st.watched[run.key] && run.status === "waiting" }).length
-  readonly property var barModel: Model.barState({
+  readonly property var barModel: ViewModel.barState({
     unseen: Object.keys(st.unseen).length,
     waiting: waitingWatched,
     problem: problem,
@@ -122,6 +128,7 @@ Item {
     var nextErrors = Model.shallow(repoErrors)
     delete nextErrors[name]
     repoErrors = nextErrors
+    forgetRepo(name)
     delete listed[name]
     pruneJobs()
   }
@@ -130,6 +137,16 @@ Item {
 
   function fetchJobs(run) {
     enqueue(Model.jobsRequest(run.repo, run.id), true)
+    pump()
+  }
+
+  // For the run expanded in the panel, which picked `baseline` on the repo's
+  // default branch. The branch is asked for the first time a run of that repo
+  // is expanded, and a baseline's jobs once per attempt.
+  function fetchBaseline(repo, baseline) {
+    var request = Model.comparisonRequest(repo, branches[repo] || "", baseline, baselines)
+    if (!request) return
+    enqueue(request, true)
     pump()
   }
 
@@ -166,14 +183,7 @@ Item {
   }
 
   function enqueue(request, front) {
-    for (var i = 0; i < queue.length; i++) {
-      if (queue[i].id !== request.id) continue
-      if (request.then) queue[i].then = request.then
-      return
-    }
-    if (!request.then && current && current.id === request.id) return
-    if (front) queue.unshift(request)
-    else queue.push(request)
+    Model.enqueue(queue, current, request, front)
   }
 
   function pump() {
@@ -183,7 +193,8 @@ Item {
       return
     }
     current = queue.shift()
-    ghProcess.command = Model.ghArgv(current, Model.etagFor(current, etags, jobs, listed))
+    var held = { jobs: jobs, baselines: baselines, listed: listed, branches: branches }
+    ghProcess.command = Model.ghArgv(current, Model.etagFor(current, etags, held))
     ghProcess.environment = Model.ghEnvironment(current)
     ghProcess.running = true
     watchdog.restart()
@@ -239,7 +250,13 @@ Item {
     } else if (request.kind === "list") {
       setRepoError(request.repo, reason === "notfound" ? "notfound" : "")
       if (reason === "notfound") clearRepo(request.repo)
-      if (body) applyRuns(request.repo, Model.normalizeRuns(body, request.repo), true)
+      if (body) {
+        var runs = Model.normalizeRuns(body, request.repo)
+        var nextPages = Model.shallow(pages)
+        nextPages[request.repo] = runs
+        pages = nextPages
+        applyRuns(request.repo, runs, true)
+      }
       if (reason === "" ) followUps(request.repo)
     } else if (request.kind === "run") {
       var key = request.repo + "#" + request.runId
@@ -254,6 +271,15 @@ Item {
       }
     } else if (request.kind === "jobs") {
       applyJobSummary(request, body)
+    } else if (request.kind === "baseline") {
+      if (body) baselines = Model.remember(baselines, request.baseline, Model.jobSummary(body), Model.MAX_BASELINES)
+    } else if (request.kind === "repo") {
+      var branch = body ? Model.defaultBranch(body) : ""
+      if (branch) {
+        var nextBranches = Model.shallow(branches)
+        nextBranches[request.repo] = branch
+        branches = nextBranches
+      }
     }
   }
 
@@ -265,8 +291,17 @@ Item {
     repoErrors = next
   }
 
+  // Reassigns only what changes: a repo that is not found comes by every round.
+  function forgetRepo(repo) {
+    if (pages[repo]) pages = Model.withoutKey(pages, repo)
+    if (branches[repo]) branches = Model.withoutKey(branches, repo)
+    var kept = Model.withoutRepoRuns(baselines, repo)
+    if (Object.keys(kept).length !== Object.keys(baselines).length) baselines = kept
+  }
+
   function clearRepo(repo) {
     delete listed[repo]
+    forgetRepo(repo)
     if (!live[repo]) return
     var next = Model.shallow(live)
     delete next[repo]
@@ -380,7 +415,9 @@ Item {
   }
 
   function sendNotification(event, summary) {
-    var note = Model.notificationFor(event, summary, function(key) { return strings.t(key) })
+    var note = Model.notificationFor(event, summary, function(key, count) {
+      return count === undefined ? strings.t(key) : strings.tn(key, count)
+    })
     // A warning's id is kept, so the final result can replace it on screen.
     send(note, event.replaceId || 0, event.final ? "" : event.run.key)
   }
