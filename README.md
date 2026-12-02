@@ -6,7 +6,7 @@ An Omarchy bar widget that shows the GitHub Actions runs in the repos you subscr
 
 ## What it does
 
-- **Repos tab:** press `/` and type to search your GitHub, or type a full `owner/name`. Each repo has a rule for what notifies you: watched runs (the default), all failures or all runs.
+- **Repos tab:** press `/` from any tab and type to search your GitHub, or type a full `owner/name`. Each repo has a rule for what notifies you: watched runs (the default), all failures or all runs. Click the rule next to a repo, or select it and press Enter, to switch between them.
 - **Running tab:** every active run across your repos, with one block per job.
 - **Watch a run:** click it, or press Enter. You get a notification when a job first fails, when the run ends, and when it waits for approval. Runs you start are watched automatically.
 - **Job details:** right-click a run, or press the right arrow.
@@ -49,7 +49,7 @@ The screenshots use made-up repos.
 omarchy plugin add https://github.com/bselleslagh/omarchy-gh-actions --enable
 ```
 
-Pick where the icon goes in the bar (the right section is preselected). Then click the icon, open the Repos tab, press `/` and type a repo to subscribe to it.
+Pick where the icon goes in the bar (the right section is preselected). Then click the icon (it opens on the Repos tab while you have no repos), press `/` and type a repo to subscribe to it.
 
 To get a newer version later:
 

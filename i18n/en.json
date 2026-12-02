@@ -25,7 +25,7 @@
   "rule.failures": "All failures",
   "rule.all": "All runs",
   "empty.noRepos": "No repos yet",
-  "empty.noReposHint": "Add a repo in the Repos tab to start watching its runs.",
+  "empty.noReposHint": "Press / to search your repos and start watching their runs.",
   "empty.quiet": "All quiet",
   "empty.quietHint": "Nothing is running in your repos.",
   "empty.recent": "Nothing finished in the last 24 hours.",

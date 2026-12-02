@@ -158,7 +158,11 @@ Panel {
 
   onOpenedChanged: {
     nowMs = Date.now()
-    if (opened) return
+    // With nothing subscribed yet, the only useful first step is adding a repo.
+    if (opened) {
+      if (st.repos.length === 0 && tab !== "repos") setTab("repos")
+      return
+    }
     filterText = ""
     addFocused = false
     cursorActive = false
@@ -549,7 +553,7 @@ Panel {
       anchors.verticalCenter: parent.verticalCenter
       bordered: true
       text: repoRow.entry ? strings.t("rule." + repoRow.entry.rule) : ""
-      foreground: repoRow.entry && repoRow.entry.rule === "watched" ? root.dim : root.foreground
+      foreground: root.foreground
       fontFamily: root.fontFamily
       fontSize: Style.font.bodySmall
       onClicked: root.activate(repoRow.entry)
@@ -643,7 +647,11 @@ Panel {
         else if (key === "2") root.setTab("recent")
         else if (key === "3") root.setTab("repos")
         else if ((key === "m" || key === "M") && root.service) root.service.setMineOnly(!root.st.mineOnly)
-        else if (key === "/" && root.tab === "repos") root.focusAddField()
+        else if (key === "/") {
+          // From any tab: the add field only exists on Repos, so go there first.
+          if (root.tab !== "repos") root.setTab("repos")
+          Qt.callLater(root.focusAddField)
+        }
         else if ((key === "a" || key === "A") && root.tab === "running" && root.service) root.service.watchAll()
         else if ((key === "o" || key === "O") && root.cursorRow) {
           var row = root.cursorRow
